@@ -23,7 +23,7 @@ from .core.models import (
     digest,
     scope,
 )
-from .core.protocols import Embedder, Reranker, TokenCounter
+from .core.protocols import Embedder, Reranker, SparseEncoder, TokenCounter
 from .engine import EvidenceEngine
 
 
@@ -62,7 +62,8 @@ class Recall(Record):
 class Memory:
     """Persistent memory for one namespace.
 
-    Without an embedder retrieval is lexical; with one it defaults to hybrid.
+    Without an embedder retrieval is lexical; with one it defaults to hybrid. A
+    ``sparse_encoder`` adds a learned sparse channel to either.
     Pass ``search`` to fix the default search options for every recall.
     """
 
@@ -77,6 +78,7 @@ class Memory:
         chunk_size: int = 1200,
         chunk_overlap: int = 200,
         search: SearchOptions | None = None,
+        sparse_encoder: SparseEncoder | None = None,
     ) -> None:
         self.namespace = scope(namespace)
         self.search = search
@@ -87,6 +89,7 @@ class Memory:
             token_counter=token_counter,
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
+            sparse_encoder=sparse_encoder,
         )
 
     @classmethod

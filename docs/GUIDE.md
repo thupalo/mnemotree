@@ -334,6 +334,47 @@ a commit `revision`, `dimensions`, and optional `cache_dir` (default
 `~/.mnemotree/models`) and prompts; it downloads on first use, not when opened. The
 default lexical configuration contacts no provider.
 
+### Learned sparse retrieval (SPLADE)
+
+A `SparseEncoder` adds a learned sparse channel: each chunk becomes a weighted bag of
+vocabulary terms, including related terms the text never uses, so a query can match
+a message it shares no word with. It is opt-in and works with or without an embedder.
+`mnemotree[lite]` provides the local `sentence-transformers` kind, which loads any
+sentence-transformers `SparseEncoder`. For Polish,
+[speakleash/Bielik-SPLADE-82M-v1.0](https://huggingface.co/speakleash/Bielik-SPLADE-82M-v1.0)
+(see [examples/evidence/splade-pl.json](../examples/evidence/splade-pl.json)):
+
+```json
+{
+  "sparse": {
+    "kind": "sentence-transformers",
+    "model": "speakleash/Bielik-SPLADE-82M-v1.0",
+    "revision": "0010e96c9809f54c5d5288aed5030c96aa64fc8c"
+  },
+  "search": { "mode": "lexical" }
+}
+```
+
+Optional keys are `batch_size`, `device`, and `query_model` with `query_revision`
+to encode queries with another model over the same vocabulary, such as the
+inference-free `speakleash/Bielik-SPLADE-static-v1.0`. Python callers pass
+`sparse_encoder=` to `Memory` or `EvidenceEngine`.
+
+The channel runs in `lexical` and `hybrid` modes and is fused with the others by RRF
+under the name `sparse`, weighted by `sparse_weight`. `SearchOptions.sparse` is `null`
+by default (use the channel when the engine has an encoder); `false` leaves it out,
+and `true` requires it, failing rather than falling back. The database records the
+encoder's `SparseSpec` like an embedding spec: another model, revision or query model
+needs a fresh database, an existing corpus without postings cannot gain them in place,
+and a sparse database opened without its encoder still reads but rejects new writes.
+Atoms are not sparse-encoded.
+
+Bielik-SPLADE reads at most 512 of its tokens per chunk, about 2,000 Polish
+characters, so the default 1,200-character chunks are encoded whole. It is licensed
+under the Gemma Terms of Use, not MIT: selecting it downloads the model and the
+terms apply to your use of it. Encoding on CPU took about 0.35 s per full 512-token
+chunk on 12 threads, so it suits conversational memory better than bulk imports.
+
 Python callers can pass a `Reranker` with async `score(query, texts)` returning one
 finite score per candidate. There is no automatic reranker or LLM. Evaluation
 reports record a custom reranker's class, not its model, so record the model and
@@ -374,7 +415,10 @@ configurable overlap. The namespace filter runs before each channel's candidate 
 FTS5 uses sanitized OR query terms and BM25, with statistics from that namespace's own
 table, so one namespace's writes cannot change another's ranking; dense search uses
 exact cosine distance
-over every eligible row in sqlite-vec. The union is fused with weighted RRF,
+over every eligible row in sqlite-vec. The optional sparse channel scores the exact
+dot product of query and chunk term weights from an inverted index in the same file
+(`evidence_sparse`, one row per active term of each chunk), reading only the
+postings of the query's terms in that namespace. The union is fused with weighted RRF,
 optionally reranked, then packed. `candidate_limit` sets the depth of each channel;
 `limit` sets how much evidence is returned. Search is read-only: it updates no
 importance or access counters.
@@ -583,6 +627,8 @@ a reranker or another representation.
 ## Limits
 
 - Dense scoring is exact, so it is linear in eligible corpus size; there is no ANN.
+- Sparse scoring is exact over the query terms' postings; its cost grows with how
+  many chunks contain those terms, and a SPLADE chunk stores a few hundred postings.
 - Fixed character chunking can split sentences or code blocks.
 - SQLite work is synchronous and can block an async event loop; the target is a
   modest local store.

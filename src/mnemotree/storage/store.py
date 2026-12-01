@@ -1,10 +1,10 @@
-"""One SQLite transaction owns sources, FTS5, vectors, and ingestion receipts."""
+"""One SQLite transaction owns sources, FTS5, vectors, sparse postings, and receipts."""
 
 from __future__ import annotations
 
 import sqlite3
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -18,14 +18,25 @@ from ..core.models import (
     EmbeddingSpec,
     IngestReceipt,
     Source,
+    SparseSpec,
     digest,
     scope,
 )
 from ..errors import ConfigurationError, IngestConflict, ProviderError
 from .atom_store import AtomStore
 from .lexical import create_fts, fts_table, index_text, match_expression
-from .schema import CHUNK_FTS, configure, connect, create_tables, stored_embedding_spec
+from .schema import (
+    CHUNK_FTS,
+    configure,
+    configure_sparse,
+    connect,
+    create_tables,
+    stored_embedding_spec,
+    stored_sparse_spec,
+)
 from .selection import ALL_ROWS, RowFilter
+from .sparse import SEARCH as SPARSE_SEARCH
+from .sparse import postings, query_json
 from .vectors import vector_blob
 
 
@@ -51,13 +62,16 @@ class IngestBatch:
     vectors: Sequence[Sequence[float]] | None = None
     atoms: Sequence[Atom] = ()
     atom_vectors: Sequence[Sequence[float]] | None = None
+    # One per chunk; required when the database has a sparse spec.
+    sparse: Sequence[Mapping[int, float]] | None = None
 
 
 class IngestBlobs(NamedTuple):
-    """Encoded vectors of one request: per chunk, and per atom."""
+    """Encoded vectors of one request: per chunk, and per atom; and chunk postings."""
 
     chunks: list[bytes]
     atoms: list[bytes]
+    sparse: list[list[tuple[int, float]]]
 
 
 class SQLiteEvidenceStore:
@@ -73,6 +87,7 @@ class SQLiteEvidenceStore:
         *,
         embedding_spec: EmbeddingSpec | None = None,
         extractor_config: dict[str, Any] | None = None,
+        sparse_spec: SparseSpec | None = None,
     ):
         self._lock = threading.RLock()
         self.db = connect(path)
@@ -80,6 +95,7 @@ class SQLiteEvidenceStore:
             create_tables(self.db)
             with self.transaction():
                 self.embedding_spec = configure(self.db, embedding_spec)
+                self.sparse_spec = configure_sparse(self.db, sparse_spec)
             self.atoms = AtomStore(
                 self.db, self.embedding_spec.dimensions if self.embedding_spec else None
             )
@@ -133,6 +149,7 @@ class SQLiteEvidenceStore:
             # Another process may have configured the file since this instance opened it.
             if (
                 stored_embedding_spec(self.db) != self.embedding_spec
+                or stored_sparse_spec(self.db) != self.sparse_spec
                 or self.atoms.configure(self.extractor_config) != self.extractor_config
             ):
                 raise ConfigurationError(
@@ -142,7 +159,7 @@ class SQLiteEvidenceStore:
             if replay:
                 return replay
             try:
-                self._insert(batch, blobs.chunks)
+                self._insert(batch, blobs.chunks, blobs.sparse)
                 self.atoms.insert(batch.namespace, batch.atoms, blobs.atoms)
             except sqlite3.IntegrityError as exc:
                 raise IngestConflict(
@@ -172,8 +189,23 @@ class SQLiteEvidenceStore:
         chunk_blobs = self._encode_chunk_vectors(batch.vectors, len(batch.chunks))
         self._check_atoms(batch.atoms, by_id)
         return IngestBlobs(
-            chunk_blobs, self._encode_atom_vectors(batch.atom_vectors, len(batch.atoms))
+            chunk_blobs,
+            self._encode_atom_vectors(batch.atom_vectors, len(batch.atoms)),
+            self._chunk_postings(batch.sparse, len(batch.chunks)),
         )
+
+    def _chunk_postings(
+        self, vectors: Sequence[Mapping[int, float]] | None, chunk_count: int
+    ) -> list[list[tuple[int, float]]]:
+        if not self.sparse_spec:
+            if vectors is not None:
+                raise ValueError("sparse vectors supplied without a sparse specification")
+            return []
+        if vectors is None or len(vectors) != chunk_count:
+            raise ProviderError(
+                "every chunk requires a sparse vector before acknowledging ingestion"
+            )
+        return [postings(vector) for vector in vectors]
 
     def _encode_chunk_vectors(
         self, vectors: Sequence[Sequence[float]] | None, chunk_count: int
@@ -209,7 +241,12 @@ class SQLiteEvidenceStore:
             raise ProviderError("every atom requires an embedding")
         return [vector_blob(vector, self.embedding_spec.dimensions) for vector in vectors]
 
-    def _insert(self, batch: IngestBatch, blobs: Sequence[bytes]) -> None:
+    def _insert(
+        self,
+        batch: IngestBatch,
+        blobs: Sequence[bytes],
+        sparse: Sequence[Sequence[tuple[int, float]]] = (),
+    ) -> None:
         """Write sources, chunks and their index rows; the caller holds the transaction."""
         namespace, request_id, session_id = batch.namespace, batch.request_id, batch.session_id
         sources, chunks = batch.sources, batch.chunks
@@ -264,6 +301,11 @@ class SQLiteEvidenceStore:
                 self.db.execute(
                     "INSERT INTO evidence_vec(chunk_rowid,namespace,embedding) VALUES(?,?,?)",
                     (cursor.lastrowid, namespace, blobs[index]),
+                )
+            if sparse:
+                self.db.executemany(
+                    "INSERT INTO evidence_sparse(namespace,term,chunk_rowid,weight) VALUES(?,?,?,?)",
+                    [(namespace, term, cursor.lastrowid, weight) for term, weight in sparse[index]],
                 )
 
     def assistant_share(self, namespace: str) -> float:
@@ -394,6 +436,28 @@ class SQLiteEvidenceStore:
                 (blob, namespace, limit, *rows.params),
             ).fetchall()
         return [(self._chunk(row), 1.0 - float(row["distance"])) for row in matches]
+
+    def sparse(
+        self,
+        namespace: str,
+        weights: Mapping[int, float],
+        limit: int,
+        *,
+        rows: RowFilter = ALL_ROWS,
+    ) -> list[tuple[Chunk, float]]:
+        """Chunks by exact dot product with the query's sparse vector."""
+        scope(namespace)
+        if self.sparse_spec is None:
+            raise ConfigurationError("sparse retrieval needs an indexed sparse encoder")
+        terms = query_json(weights)
+        if terms is None:
+            return []
+        with self._lock:
+            matches = self.db.execute(
+                SPARSE_SEARCH.format(rows=rows.condition("p.chunk_rowid")),
+                (terms, namespace, *rows.params, limit),
+            ).fetchall()
+        return [(self._chunk(row), float(row["score"])) for row in matches]
 
     def window(
         self,

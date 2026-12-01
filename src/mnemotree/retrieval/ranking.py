@@ -55,6 +55,7 @@ def channel_weights(options: SearchOptions) -> dict[str, float]:
     return {
         "lexical": options.lexical_weight,
         "dense": options.dense_weight,
+        "sparse": options.sparse_weight,
         "atom_lexical": options.lexical_weight * options.atom_weight,
         "atom_dense": options.dense_weight * options.atom_weight,
     }

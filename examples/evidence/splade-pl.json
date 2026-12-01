@@ -1,0 +1,15 @@
+{
+  "chunk_size": 1200,
+  "chunk_overlap": 200,
+  "sparse": {
+    "kind": "sentence-transformers",
+    "model": "speakleash/Bielik-SPLADE-82M-v1.0",
+    "revision": "0010e96c9809f54c5d5288aed5030c96aa64fc8c"
+  },
+  "search": {
+    "mode": "lexical",
+    "candidate_limit": 100,
+    "limit": 10,
+    "token_budget": 8000
+  }
+}

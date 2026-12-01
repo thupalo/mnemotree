@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Protocol
 
-from .models import AtomDraft, EmbeddingSpec, ExtractorSpec, Passage
+from .models import AtomDraft, EmbeddingSpec, ExtractorSpec, Passage, SparseSpec
 
 
 class Embedder(Protocol):
@@ -15,6 +15,21 @@ class Embedder(Protocol):
     async def embed_documents(self, texts: Sequence[str]) -> Sequence[Sequence[float]]: ...
 
     async def embed_query(self, text: str) -> Sequence[float]: ...
+
+
+class SparseEncoder(Protocol):
+    """Weighted vocabulary terms per text, scored by dot product (SPLADE and similar).
+
+    Each result maps a non-negative term ID to a positive finite weight; zero
+    weights may be omitted.
+    """
+
+    @property
+    def spec(self) -> SparseSpec: ...
+
+    async def encode_documents(self, texts: Sequence[str]) -> Sequence[Mapping[int, float]]: ...
+
+    async def encode_query(self, text: str) -> Mapping[int, float]: ...
 
 
 class Reranker(Protocol):

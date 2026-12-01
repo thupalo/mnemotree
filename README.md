@@ -23,7 +23,8 @@ get back what was said, not a model's summary of it.
 - **Durable:** sources, chunks, both indexes and an idempotency receipt commit in one
   transaction.
 - **Hybrid:** FTS5 BM25 and sqlite-vec cosine search, fused with RRF, with optional
-  reranking.
+  reranking and an opt-in learned sparse (SPLADE) channel, e.g. Bielik-SPLADE for
+  Polish ([guide](docs/GUIDE.md#learned-sparse-retrieval-splade)).
 - **Bounded:** evidence is packed into an exact token budget, with a trace of every
   candidate, rank and packing loss.
 - **Isolated:** every read and write is scoped to one namespace.
@@ -62,7 +63,7 @@ vocabulary once; see [the guide](docs/GUIDE.md#configuration) to run offline.
 | Extra | Adds |
 | --- | --- |
 | `embeddings` | OpenAI-compatible HTTP embedder and extractor |
-| `lite` | Local SentenceTransformer embedder |
+| `lite` | Local SentenceTransformer embedder, and the opt-in SPLADE sparse channel |
 | `serve` | HTTP service: AML Add/Search, plus routes to list, read and delete memories |
 | `all` | All of the above |
 

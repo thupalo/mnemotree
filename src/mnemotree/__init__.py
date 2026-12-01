@@ -11,6 +11,7 @@ from .core.models import (
     Message,
     SearchOptions,
     SearchResult,
+    SparseSpec,
 )
 from .engine import EvidenceEngine
 from .errors import (
@@ -38,4 +39,5 @@ __all__ = [
     "Recall",
     "SearchOptions",
     "SearchResult",
+    "SparseSpec",
 ]

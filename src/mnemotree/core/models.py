@@ -54,6 +54,22 @@ class EmbeddingSpec(Record):
         return digest(self.model_dump())
 
 
+class SparseSpec(Record):
+    """Identity of a learned sparse (SPLADE-style) encoder and its vocabulary.
+
+    Term IDs index the encoder's vocabulary, so a database keeps the first spec it
+    was given; another model, revision or query encoder needs a rebuild.
+    """
+
+    provider: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    revision: str = Field(min_length=1)
+
+    @property
+    def signature(self) -> str:
+        return digest(self.model_dump())
+
+
 class IngestReceipt(Record):
     # Receipts are stored and re-read on replay; a field added by a newer
     # version must not make an older one reject its own database.
@@ -231,6 +247,10 @@ class SearchOptions(Record):
     rrf_k: int = Field(default=60, ge=1)
     lexical_weight: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     dense_weight: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    # Learned sparse channel (lexical and hybrid modes). None uses it when the engine has
+    # a sparse encoder; True requires one; False leaves the channel out.
+    sparse: bool | None = None
+    sparse_weight: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     # Keep at most this many fused candidates per source message: long assistant
     # turns otherwise occupy several candidate slots and several returned items.
     chunks_per_source: int | None = Field(default=None, ge=1)

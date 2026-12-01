@@ -7,8 +7,9 @@ from pathlib import Path
 
 import sqlite_vec
 
-from ..core.models import EmbeddingSpec
+from ..core.models import EmbeddingSpec, SparseSpec
 from ..errors import ConfigurationError
+from .sparse import SPARSE_TABLE
 
 SCHEMA_VERSION = "5"
 
@@ -125,4 +126,34 @@ def configure(db: sqlite3.Connection, requested: EmbeddingSpec | None) -> Embedd
             "AFTER DELETE ON evidence_chunks BEGIN "
             "DELETE FROM evidence_vec WHERE chunk_rowid=old.rowid; END"
         )
+    return spec
+
+
+def stored_sparse_spec(db: sqlite3.Connection) -> SparseSpec | None:
+    row = db.execute("SELECT value FROM evidence_config WHERE key='sparse_spec'").fetchone()
+    return SparseSpec.model_validate_json(row[0]) if row else None
+
+
+def configure_sparse(db: sqlite3.Connection, requested: SparseSpec | None) -> SparseSpec | None:
+    """Record the sparse encoder spec; return the one the database uses.
+
+    The same rules as ``configure`` for embeddings: the first spec sticks, a
+    different one or a corpus already indexed without postings needs a rebuild, and
+    a sparse database opened without an encoder still reads.
+    """
+    spec = stored_sparse_spec(db)
+    if requested and spec and requested != spec:
+        raise ConfigurationError(
+            "sparse encoder signature mismatch; use a separately rebuilt database"
+        )
+    if requested and not spec:
+        if db.execute("SELECT 1 FROM evidence_chunks LIMIT 1").fetchone():
+            raise ConfigurationError("existing corpus needs an explicit sparse rebuild")
+        spec = requested
+        db.execute(
+            "INSERT INTO evidence_config VALUES('sparse_spec', ?)", (spec.model_dump_json(),)
+        )
+    if spec:
+        for statement in SPARSE_TABLE:
+            db.execute(statement)
     return spec

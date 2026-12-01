@@ -14,7 +14,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field, model_validator
 
 from .core.models import Record, SearchOptions
-from .core.protocols import Embedder, Extractor
+from .core.protocols import Embedder, Extractor, SparseEncoder
 from .engine import EvidenceEngine
 from .errors import ConfigurationError
 from .retrieval.packing import TiktokenCounter
@@ -100,6 +100,33 @@ EmbeddingConfig = Annotated[
 ]
 
 
+class SentenceTransformerSparseConfig(ProviderConfig):
+    """A local SPLADE model, e.g. ``speakleash/Bielik-SPLADE-82M-v1.0`` for Polish.
+
+    ``query_model`` optionally encodes queries with another model over the same
+    vocabulary, such as an inference-free static encoder.
+    """
+
+    kind: Literal["sentence-transformers"]
+    model: str
+    revision: str
+    query_model: str | None = None
+    query_revision: str | None = None
+    batch_size: int | None = None
+    device: str | None = None
+
+    @model_validator(mode="after")
+    def query_model_pinned(self) -> SentenceTransformerSparseConfig:
+        if (self.query_model is None) != (self.query_revision is None):
+            raise ValueError("query_model and query_revision go together")
+        return self
+
+    def build(self) -> SparseEncoder:
+        from .providers.sparse import SentenceTransformerSparseEncoder
+
+        return SentenceTransformerSparseEncoder(**self.provider_kwargs())
+
+
 class OpenAIExtractionConfig(ProviderConfig):
     kind: Literal["openai"]
     model: str
@@ -119,6 +146,7 @@ class Config(Record):
     chunk_overlap: int = 200
     tokenizer: str = "o200k_base"
     embedding: EmbeddingConfig | None = None
+    sparse: SentenceTransformerSparseConfig | None = None
     extraction: OpenAIExtractionConfig | None = None
     extraction_batch_chars: int = 12000
     search: SearchOptions | None = None
@@ -130,6 +158,7 @@ class Config(Record):
         """
         extractor = self.extraction.build() if self.extraction is not None else None
         embedder = self.embedding.build() if self.embedding is not None else None
+        sparse_encoder = self.sparse.build() if self.sparse is not None else None
         return EvidenceEngine(
             path,
             embedder=embedder,
@@ -138,4 +167,5 @@ class Config(Record):
             token_counter=TiktokenCounter(self.tokenizer),
             extractor=extractor,
             extraction_batch_chars=self.extraction_batch_chars,
+            sparse_encoder=sparse_encoder,
         )

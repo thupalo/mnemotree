@@ -164,6 +164,9 @@ def main() -> None:
                     "search": options.model_dump(mode="json"),
                     # The spec holds provider, model, dimensions and revision; no key.
                     "embedding": spec.model_dump() if spec is not None else None,
+                    "sparse": engine.sparse_encoder.spec.model_dump()
+                    if engine.sparse_encoder is not None
+                    else None,
                     "request_log": str(args.request_log) if args.request_log else None,
                 },
                 args.request_log,

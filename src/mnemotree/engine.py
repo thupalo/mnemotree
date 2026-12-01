@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -29,7 +29,7 @@ from .core.models import (
     identifier,
     scope,
 )
-from .core.protocols import Embedder, Extractor, Reranker, TokenCounter
+from .core.protocols import Embedder, Extractor, Reranker, SparseEncoder, TokenCounter
 from .errors import ConfigurationError, InvalidInput, ProviderError
 from .ingest.atoms import extract_atoms
 from .ingest.chunking import chunk_source
@@ -64,6 +64,8 @@ class QueryPlan:
     tokens: int
     truncated: bool
     vector: Sequence[float] | None
+    # The learned sparse query, when the sparse channel runs.
+    sparse: Mapping[int, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +160,8 @@ class EvidenceEngine:
 
     ``mnemotree.Memory`` binds one namespace over an engine. Configure an embedder for dense/hybrid retrieval; otherwise the default is
     lexical-only. Explicit dense/hybrid requests never silently fall back.
+    A ``sparse_encoder`` (SPLADE-style) adds a learned sparse channel to lexical and
+    hybrid searches; ``SearchOptions.sparse`` turns it off or requires it.
     """
 
     def __init__(
@@ -171,12 +175,14 @@ class EvidenceEngine:
         chunk_overlap: int = 200,
         extractor: Extractor | None = None,
         extraction_batch_chars: int = 12000,
+        sparse_encoder: SparseEncoder | None = None,
     ) -> None:
         if chunk_size < 1 or not 0 <= chunk_overlap < chunk_size:
             raise ConfigurationError("require chunk_size > chunk_overlap >= 0")
         if not 1 <= extraction_batch_chars <= 100000:
             raise ConfigurationError("extraction_batch_chars must be between 1 and 100000")
         self.embedder = embedder
+        self.sparse_encoder = sparse_encoder
         self.extractor = extractor
         self.extraction_batch_chars = extraction_batch_chars
         self.reranker = reranker
@@ -192,6 +198,7 @@ class EvidenceEngine:
             }
             if extractor
             else None,
+            sparse_spec=sparse_encoder.spec if sparse_encoder else None,
         )
 
     def close(self) -> None:
@@ -225,6 +232,8 @@ class EvidenceEngine:
             raise ConfigurationError("writes to a dense database require its configured embedder")
         if self.store.extractor_config is not None and self.extractor is None:
             raise ConfigurationError("writes to an atom database require its configured extractor")
+        if self.store.sparse_spec and self.sparse_encoder is None:
+            raise ConfigurationError("writes to a sparse database require its configured encoder")
         sources = _sources(namespace, messages, request_id, session_id)
         chunks = [
             chunk
@@ -235,7 +244,7 @@ class EvidenceEngine:
         ]
         # Network/provider work is outside the write transaction. A failure leaves
         # no half-ingested sources or acknowledged-but-unindexed memories.
-        vectors, atoms = await self._embed_and_extract(sources, chunks)
+        vectors, sparse, atoms = await self._embed_and_extract(sources, chunks)
         atom_vectors = (
             await self.embedder.embed_documents([atom.text for atom in atoms])
             if self.embedder and atoms
@@ -253,20 +262,24 @@ class EvidenceEngine:
                 vectors=vectors,
                 atoms=atoms,
                 atom_vectors=atom_vectors,
+                sparse=sparse,
             ),
         )
 
     async def _embed_and_extract(
         self, sources: Sequence[Source], chunks: Sequence[Chunk]
-    ) -> tuple[Sequence[Sequence[float]] | None, list[Atom]]:
-        """Embed the chunks and extract atoms, concurrently when both providers are set."""
+    ) -> tuple[Sequence[Sequence[float]] | None, Sequence[Mapping[int, float]] | None, list[Atom]]:
+        """Embed and sparse-encode the chunks and extract atoms, concurrently."""
         embedding: asyncio.Task[Sequence[Sequence[float]]] | None = None
+        encoding: asyncio.Task[Sequence[Mapping[int, float]]] | None = None
         extraction: asyncio.Task[list[Atom]] | None = None
+        texts = [chunk.text for chunk in chunks]
         try:
             async with asyncio.TaskGroup() as group:
                 if self.embedder is not None:
-                    texts = [chunk.text for chunk in chunks]
                     embedding = group.create_task(self.embedder.embed_documents(texts))
+                if self.sparse_encoder is not None:
+                    encoding = group.create_task(self.sparse_encoder.encode_documents(texts))
                 if self.extractor is not None:
                     extraction = group.create_task(self._extract(self.extractor, sources))
         except ExceptionGroup as failures:
@@ -275,7 +288,8 @@ class EvidenceEngine:
             error = failures.exceptions[0]
         else:
             vectors = embedding.result() if embedding is not None else None
-            return vectors, extraction.result() if extraction is not None else []
+            sparse = encoding.result() if encoding is not None else None
+            return vectors, sparse, extraction.result() if extraction is not None else []
         # Raised outside the handler so the error keeps its own cause and context.
         raise error
 
@@ -381,6 +395,10 @@ class EvidenceEngine:
             if self.embedder is None:
                 raise ConfigurationError("dense/hybrid retrieval requires the indexed embedder")
             vector = await self.embedder.embed_query(bounded)
+        sparse = None
+        if self._sparse_channel(options):
+            assert self.sparse_encoder is not None
+            sparse = await self.sparse_encoder.encode_query(bounded)
         return QueryPlan(
             text=query,
             options=query_options,
@@ -389,7 +407,25 @@ class EvidenceEngine:
             tokens=self.counter.count(bounded),
             truncated=bounded != unbounded,
             vector=vector,
+            sparse=sparse,
         )
+
+    def _sparse_channel(self, options: SearchOptions) -> bool:
+        """Whether a search runs the sparse channel; an explicit request never falls back."""
+        if options.sparse is False:
+            return False
+        # Atoms are not sparse-encoded, so an atoms-only search has no sparse channel.
+        usable = (
+            self.sparse_encoder is not None
+            and options.mode != "dense"
+            and options.representation != "atoms"
+        )
+        if options.sparse and not usable:
+            raise ConfigurationError(
+                "sparse retrieval requires lexical or hybrid mode over raw chunks "
+                "and the indexed sparse encoder"
+            )
+        return usable
 
     def _retrieve(
         self, namespace: str, plan: QueryPlan, options: SearchOptions, rows: RowFilter
@@ -465,6 +501,8 @@ class EvidenceEngine:
             )
         if plan.vector is not None:
             channels["dense"] = self.store.dense(namespace, plan.vector, limit, rows=rows)
+        if plan.sparse is not None:
+            channels["sparse"] = self.store.sparse(namespace, plan.sparse, limit, rows=rows)
         return channels
 
     def _atom_channels(

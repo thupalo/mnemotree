@@ -76,6 +76,10 @@ def check_servable(engine: EvidenceEngine, options: SearchOptions) -> None:
     if engine.store.embedding_spec and engine.embedder is None:
         # Every Add would fail, and the client would be told to retry forever.
         raise ValueError("a dense database requires its configured embedder")
+    if engine.store.sparse_spec and engine.sparse_encoder is None:
+        raise ValueError("a sparse database requires its configured sparse encoder")
+    if options.sparse and engine.sparse_encoder is None:
+        raise ValueError("sparse search requires a sparse encoder")
     if options.representation != "raw" and engine.store.extractor_config is None:
         raise ConfigurationError("atom retrieval service requires an extracted corpus")
 
